@@ -917,6 +917,14 @@ input[type="range"]::-webkit-slider-thumb:hover {
   font-weight: 600;
 }
 
+.stat-subvalue {
+  display: block;
+  font-family: var(--font-family-sans);
+  font-size: 0.72rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
 .font-highlight .stat-value {
   color: var(--accent-color);
   font-size: 1.25rem;

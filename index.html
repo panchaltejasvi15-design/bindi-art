@@ -166,11 +166,32 @@
           <div id="density-slider-container" class="form-group">
             <div class="slider-header">
               <label for="slider-threshold">Density / Scale Limit</label>
-              <span id="val-threshold" class="slider-value">Auto</span>
+              <span id="val-threshold" class="slider-value">100%</span>
             </div>
-            <input type="range" id="slider-threshold" min="10" max="100" value="40" title="Adjusts how detailed the portrait is by scaling rows/cols">
+            <input type="range" id="slider-threshold" min="10" max="100" value="100" title="How much of the canvas the portrait fills. Lower values make a smaller portrait with fewer bindis">
           </div>
           <div class="form-group">
+            <label for="select-detail-method">Detail Method</label>
+            <select id="select-detail-method">
+              <option value="dither" selected>Dithered (sharper, best for small)</option>
+              <option value="classic">Posterized (classic flat zones)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <div class="slider-header">
+              <label for="slider-detail-boost">Detail Boost</label>
+              <span id="val-detail-boost" class="slider-value">50%</span>
+            </div>
+            <input type="range" id="slider-detail-boost" min="0" max="100" value="50" step="5" title="Sharpens features one or two bindis wide (eyes, lips, hairline)">
+          </div>
+          <div id="dither-strength-container" class="form-group">
+            <div class="slider-header">
+              <label for="slider-dither-strength">Dither Strength</label>
+              <span id="val-dither-strength" class="slider-value">85%</span>
+            </div>
+            <input type="range" id="slider-dither-strength" min="0" max="100" value="85" step="5" title="Higher mixes bindi sizes more for smoother tones; lower gives calmer, more uniform patches">
+          </div>
+          <div id="posterization-container" class="form-group hidden">
             <div class="slider-header">
               <label for="slider-posterization">Posterization Zones</label>
               <span id="val-posterization" class="slider-value">4</span>

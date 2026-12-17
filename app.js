@@ -11,8 +11,11 @@ const state = {
   cellPadding: 1.0,         // Spacing between cells in mm
   brightness: 0,            // Adjustment offset (-100 to 100)
   contrast: 0,              // Adjustment offset (-100 to 100)
-  densityFactor: 40,        // Scale/detail limit (used to downscale grid if needed)
-  posterizationZones: 4,    // Number of discrete tonal zones (3 to 6)
+  densityFactor: 100,       // % of the canvas the grid fills (lower = smaller portrait, fewer bindis)
+  posterizationZones: 4,    // Number of discrete tonal zones (3 to 6), classic method only
+  detailMethod: 'dither',   // 'dither' (error diffusion) or 'classic' (posterised zones)
+  ditherStrength: 85,       // % of tone error passed to neighbours (dither method)
+  detailBoost: 50,          // % local-contrast boost at single-bindi scale
   bgThreshold: 8,           // Background suppression threshold 0-30 (%)
   invertMapping: true,      // True: Darker = Larger bindis, False: Lighter = Larger bindis
   colorCodePrint: false,    // True: Faintly color-code numbers on print pages
@@ -83,6 +86,13 @@ const el = {
   valThreshold: document.getElementById('val-threshold'),
   sliderPosterization: document.getElementById('slider-posterization'),
   valPosterization: document.getElementById('val-posterization'),
+  posterizationContainer: document.getElementById('posterization-container'),
+  selectDetailMethod: document.getElementById('select-detail-method'),
+  sliderDetailBoost: document.getElementById('slider-detail-boost'),
+  valDetailBoost: document.getElementById('val-detail-boost'),
+  sliderDitherStrength: document.getElementById('slider-dither-strength'),
+  valDitherStrength: document.getElementById('val-dither-strength'),
+  ditherStrengthContainer: document.getElementById('dither-strength-container'),
   sliderBgThreshold: document.getElementById('slider-bg-threshold'),
   valBgThreshold: document.getElementById('val-bg-threshold'),
   checkInvert: document.getElementById('check-invert'),
@@ -222,6 +232,26 @@ function setupEventListeners() {
   el.sliderPosterization.addEventListener('input', (e) => {
     state.posterizationZones = parseInt(e.target.value, 10);
     el.valPosterization.textContent = state.posterizationZones;
+    processAndRender();
+  });
+
+  el.selectDetailMethod.addEventListener('change', (e) => {
+    state.detailMethod = e.target.value;
+    const classic = state.detailMethod === 'classic';
+    el.posterizationContainer.classList.toggle('hidden', !classic);
+    el.ditherStrengthContainer.classList.toggle('hidden', classic);
+    processAndRender();
+  });
+
+  el.sliderDetailBoost.addEventListener('input', (e) => {
+    state.detailBoost = parseInt(e.target.value, 10);
+    el.valDetailBoost.textContent = state.detailBoost + '%';
+    processAndRender();
+  });
+
+  el.sliderDitherStrength.addEventListener('input', (e) => {
+    state.ditherStrength = parseInt(e.target.value, 10);
+    el.valDitherStrength.textContent = state.ditherStrength + '%';
     processAndRender();
   });
 
@@ -389,7 +419,12 @@ function initBindiSizesInputs() {
 }
 
 function updateUIStrings() {
-  el.statDimensions.innerHTML = `${state.canvasWidthM.toFixed(1)}m &times; ${state.canvasHeightM.toFixed(1)}m`;
+  let html = `${state.canvasWidthM.toFixed(1)}m &times; ${state.canvasHeightM.toFixed(1)}m`;
+  if (state.originalImage && state.gridCols > 0) {
+    const { widthMM, heightMM } = getPortraitSizeMM();
+    html += `<small class="stat-subvalue">Art: ${(widthMM / 1000).toFixed(2)} &times; ${(heightMM / 1000).toFixed(2)}m</small>`;
+  }
+  el.statDimensions.innerHTML = html;
 }
 
 // ==========================================================================
@@ -445,10 +480,10 @@ function removeImage() {
 
 // Coordinates image resizing, contrast tuning, sampling, and layout calculations
 function processAndRender() {
-  updateUIStrings();
-  if (!state.originalImage) return;
+  if (!state.originalImage) { updateUIStrings(); return; }
   
   calculateGridDimensions();
+  updateUIStrings();
   sampleImageToGrid();
   calculateTiledLayout();
   
@@ -490,8 +525,13 @@ function calculateGridDimensions() {
   let rows = Math.floor((activeHeightMM - state.physicalCellSizeMM) / state.hexRowHeightMM) + 1;
   if (rows < 1) rows = 1;
   
-  // Scale resolution dynamically based on Density slider
-  const scaling = state.densityFactor / 100;
+  // Shrink the grid (and so the printed portrait) when asked to:
+  //  - Standard mode: Density / Scale slider (100% = fill the canvas)
+  //  - Community mode: fit the grid to the chosen bindi budget
+  let scaling = state.densityFactor / 100;
+  if (state.renderMode === 'community') {
+    scaling = Math.min(1, Math.sqrt(state.communityBudget / (cols * rows)));
+  }
   cols = Math.max(5, Math.round(cols * scaling));
   rows = Math.max(5, Math.round(rows * scaling));
   
@@ -499,209 +539,325 @@ function calculateGridDimensions() {
   state.gridRows = rows;
 }
 
-// 2. Sample Image Pixels to 2D Level Grid (Advanced Pipeline)
+// Physical size of the bindi grid in mm (odd rows stick out by half a cell)
+function getPortraitSizeMM() {
+  const widthMM = (state.gridCols + 0.5) * state.physicalCellSizeMM;
+  const heightMM = (state.gridRows - 1) * state.hexRowHeightMM + state.physicalCellSizeMM;
+  return { widthMM, heightMM };
+}
+
+// 2. Sample Image Pixels to 2D Level Grid
+//
+// Pipeline:
+//   A. Measure the average brightness under every hex cell (high-quality resize,
+//      exact hex cell centres, odd rows shifted by half a cell).
+//   B. Brightness / contrast, then auto-levels + adaptive equalisation.
+//   C. Detail boost: local contrast at the scale of a single bindi, so small
+//      features (eyes, mouth, hairline) survive on small grids.
+//   D. Convert to bindi levels:
+//        - 'dither'  : error diffusion on the hex grid, matched to the real ink
+//                      area of each bindi size (recommended, best on small grids)
+//        - 'classic' : posterised tonal zones + median smoothing (original look)
 function sampleImageToGrid() {
   const cols = state.gridCols;
   const rows = state.gridRows;
-  
-  // ---- STEP A: Read image at a higher resolution ----
-  // We sample at 3x then downscale, so the edge detection has sub-cell detail
-  const hiResFactor = 3;
-  const hiW = cols * hiResFactor;
-  const hiH = rows * hiResFactor;
-  
-  const hiCanvas = document.createElement('canvas');
-  hiCanvas.width = hiW;
-  hiCanvas.height = hiH;
-  const hiCtx = hiCanvas.getContext('2d');
-  hiCtx.drawImage(state.originalImage, 0, 0, hiW, hiH);
-  const hiData = hiCtx.getImageData(0, 0, hiW, hiH);
-  
-  // Build high-res grayscale float array
-  const hiGray = new Float32Array(hiW * hiH);
+
+  const gray = sampleCellLuminance(cols, rows);
+  normalizeTones(gray);
+
+  const boost = state.detailBoost / 100;
+  if (boost > 0) enhanceGridDetail(gray, cols, rows, boost);
+
+  if (state.detailMethod === 'classic') {
+    quantizeClassic(gray, cols, rows);
+  } else {
+    quantizeDithered(gray, cols, rows);
+  }
+}
+
+// ---- STEP A: Average luminance under each hex cell ----
+const HEX_ROW_RATIO = 0.8660254; // row spacing / column spacing in a hex packing
+
+function sampleCellLuminance(cols, rows) {
+  // S hi-res pixels per cell pitch, so each cell is averaged over ~S*S pixels
+  const S = 6;
+  const hiW = Math.max(1, Math.round((cols + 0.5) * S));
+  const hiH = Math.max(1, Math.round(((rows - 1) * HEX_ROW_RATIO + 1) * S));
+
+  const hiCanvas = resizeImageHighQuality(state.originalImage, hiW, hiH);
+  const hiData = hiCanvas.getContext('2d').getImageData(0, 0, hiW, hiH).data;
+
   const contrastFactor = (259 * (state.contrast + 255)) / (255 * (259 - state.contrast));
-  const brightnessOffset = state.brightness * 2.55; // Scale -100..100 to -255..255
-  
+  const brightnessOffset = state.brightness * 2.55;
+
+  const hiGray = new Float32Array(hiW * hiH);
   for (let i = 0; i < hiW * hiH; i++) {
     const idx = i * 4;
-    let g = 0.299 * hiData.data[idx] + 0.587 * hiData.data[idx+1] + 0.114 * hiData.data[idx+2];
+    // Treat transparent pixels as white background
+    const a = hiData[idx + 3] / 255;
+    let g = 0.299 * hiData[idx] + 0.587 * hiData[idx + 1] + 0.114 * hiData[idx + 2];
+    g = g * a + 255 * (1 - a);
     g = g + brightnessOffset;
     g = contrastFactor * (g - 128) + 128;
     hiGray[i] = Math.max(0, Math.min(255, g));
   }
-  
-  // ---- STEP B: Unsharp Mask ----
-  // Apply a 5x5 Gaussian blur, then sharpen: sharpened = original + strength * (original - blurred)
-  const blurred = gaussianBlur5x5(hiGray, hiW, hiH);
-  const sharpStrength = 1.5; // Controls how much edges are boosted
-  for (let i = 0; i < hiGray.length; i++) {
-    hiGray[i] = Math.max(0, Math.min(255, hiGray[i] + sharpStrength * (hiGray[i] - blurred[i])));
-  }
-  
-  // ---- STEP C: Downsample sharpened/filtered hi-res to grid resolution with Hex horizontal offset ----
-  const grayGrid = new Float32Array(cols * rows);
-  for (let gy = 0; gy < rows; gy++) {
-    const isOdd = (gy % 2 === 1);
-    for (let gx = 0; gx < cols; gx++) {
-      let sum = 0;
-      let count = 0;
-      for (let dy = 0; dy < hiResFactor; dy++) {
-        const hY = gy * hiResFactor + dy;
-        if (hY >= hiH) continue;
-        for (let dx = 0; dx < hiResFactor; dx++) {
-          // Horizontal offset of 0.5 * cell width on odd rows
-          const hX = Math.round(gx * hiResFactor + dx + (isOdd ? hiResFactor / 2 : 0));
-          if (hX >= hiW) continue;
-          sum += hiGray[hY * hiW + hX];
+
+  // Average a hexagon-sized box around each cell centre
+  const gray = new Float32Array(cols * rows);
+  const halfW = S / 2;
+  const halfH = (S * HEX_ROW_RATIO) / 2;
+  for (let r = 0; r < rows; r++) {
+    const isOdd = (r % 2 === 1);
+    const cy = (r * HEX_ROW_RATIO + 0.5) * S;
+    const y0 = Math.max(0, Math.floor(cy - halfH));
+    const y1 = Math.min(hiH, Math.ceil(cy + halfH));
+    for (let c = 0; c < cols; c++) {
+      const cx = (c + 0.5 + (isOdd ? 0.5 : 0)) * S;
+      const x0 = Math.max(0, Math.floor(cx - halfW));
+      const x1 = Math.min(hiW, Math.ceil(cx + halfW));
+      let sum = 0, count = 0;
+      for (let y = y0; y < y1; y++) {
+        const rowOff = y * hiW;
+        for (let x = x0; x < x1; x++) {
+          sum += hiGray[rowOff + x];
           count++;
         }
       }
-      grayGrid[gy * cols + gx] = count > 0 ? (sum / count) : 128;
+      gray[r * cols + c] = count > 0 ? sum / count : 255;
     }
   }
-  
-  // ---- STEP D: Histogram Equalization (Dynamic Blend) ----
-  // Build a cumulative distribution function to spread tonal values evenly
-  const histogram = new Uint32Array(256);
-  for (let i = 0; i < grayGrid.length; i++) {
-    histogram[Math.round(grayGrid[i])]++;
+  return gray;
+}
+
+// Downscale in halving steps with high-quality smoothing to avoid aliasing
+// (a single big drawImage() step skips most source pixels and adds noise).
+function resizeImageHighQuality(img, targetW, targetH) {
+  let src = img;
+  let w = img.naturalWidth || img.width;
+  let h = img.naturalHeight || img.height;
+
+  while (w / 2 >= targetW && h / 2 >= targetH) {
+    w = Math.max(targetW, Math.floor(w / 2));
+    h = Math.max(targetH, Math.floor(h / 2));
+    const step = document.createElement('canvas');
+    step.width = w;
+    step.height = h;
+    const sctx = step.getContext('2d');
+    sctx.imageSmoothingEnabled = true;
+    sctx.imageSmoothingQuality = 'high';
+    sctx.drawImage(src, 0, 0, w, h);
+    src = step;
   }
-  
+
+  const out = document.createElement('canvas');
+  out.width = targetW;
+  out.height = targetH;
+  const ctx = out.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, targetW, targetH);
+  ctx.drawImage(src, 0, 0, targetW, targetH);
+  return out;
+}
+
+// ---- STEP B: Auto-levels + adaptive histogram equalisation ----
+function normalizeTones(gray) {
+  const n = gray.length;
+  const histogram = new Uint32Array(256);
+  for (let i = 0; i < n; i++) histogram[Math.round(gray[i])]++;
+
+  // Auto-levels: stretch the 1st..99th percentile to the full range
+  const lowCount = n * 0.01, highCount = n * 0.99;
+  let acc = 0, lo = 0, hi = 255;
+  for (let i = 0; i < 256; i++) { acc += histogram[i]; if (acc >= lowCount) { lo = i; break; } }
+  acc = 0;
+  for (let i = 0; i < 256; i++) { acc += histogram[i]; if (acc >= highCount) { hi = i; break; } }
+  if (hi - lo >= 16) {
+    const scale = 255 / (hi - lo);
+    histogram.fill(0);
+    for (let i = 0; i < n; i++) {
+      gray[i] = Math.max(0, Math.min(255, (gray[i] - lo) * scale));
+      histogram[Math.round(gray[i])]++;
+    }
+  }
+
+  // Equalisation LUT
   const cdf = new Float32Array(256);
   cdf[0] = histogram[0];
-  for (let i = 1; i < 256; i++) {
-    cdf[i] = cdf[i-1] + histogram[i];
-  }
-  
-  // Find CDF min (first non-zero bin)
+  for (let i = 1; i < 256; i++) cdf[i] = cdf[i - 1] + histogram[i];
   let cdfMin = 0;
+  for (let i = 0; i < 256; i++) { if (cdf[i] > 0) { cdfMin = cdf[i]; break; } }
+  const eqLUT = new Float32Array(256);
   for (let i = 0; i < 256; i++) {
-    if (cdf[i] > 0) { cdfMin = cdf[i]; break; }
+    eqLUT[i] = n > cdfMin ? ((cdf[i] - cdfMin) / (n - cdfMin)) * 255 : i;
   }
-  
-  const totalPixels = cols * rows;
-  const eqLUT = new Float32Array(256); // equalized lookup table
-  for (let i = 0; i < 256; i++) {
-    eqLUT[i] = totalPixels > 1 ? ((cdf[i] - cdfMin) / (totalPixels - cdfMin)) * 255 : i;
-  }
-  
-  // Compute grayscale variance to determine EQ blend strength dynamically
-  let sumVal = 0;
-  let sumValSq = 0;
-  for (let i = 0; i < grayGrid.length; i++) {
-    sumVal += grayGrid[i];
-    sumValSq += grayGrid[i] * grayGrid[i];
-  }
-  const meanVal = sumVal / grayGrid.length;
-  const variance = (sumValSq / grayGrid.length) - (meanVal * meanVal);
-  
-  // Dynamic blend: low-contrast images (variance < 1500) get heavier EQ (0.85),
-  // high-contrast images (variance > 3000) get lighter EQ (0.50),
-  // otherwise linearly interpolate between 0.85 and 0.50
+
+  // Low-contrast images get more equalisation, high-contrast images less
+  let sum = 0, sumSq = 0;
+  for (let i = 0; i < n; i++) { sum += gray[i]; sumSq += gray[i] * gray[i]; }
+  const mean = sum / n;
+  const variance = sumSq / n - mean * mean;
   let eqBlend;
-  if (variance < 1500) {
-    eqBlend = 0.85;
-  } else if (variance > 3000) {
-    eqBlend = 0.50;
-  } else {
-    eqBlend = 0.85 - (0.35 * (variance - 1500) / (3000 - 1500));
+  if (variance < 1500) eqBlend = 0.6;
+  else if (variance > 3000) eqBlend = 0.3;
+  else eqBlend = 0.6 - 0.3 * (variance - 1500) / 1500;
+
+  for (let i = 0; i < n; i++) {
+    gray[i] = gray[i] * (1 - eqBlend) + eqLUT[Math.round(gray[i])] * eqBlend;
   }
-  
-  for (let i = 0; i < grayGrid.length; i++) {
-    const orig = grayGrid[i];
-    const eq = eqLUT[Math.round(orig)];
-    grayGrid[i] = orig * (1 - eqBlend) + eq * eqBlend;
+}
+
+// ---- STEP C: Detail boost (hex-aware unsharp mask at bindi scale) ----
+function enhanceGridDetail(gray, cols, rows, amount) {
+  // Two passes of a 7-tap hex blur ≈ a blur radius of ~1.5 cells
+  const blurred = hexBlur(hexBlur(gray, cols, rows), cols, rows);
+  for (let i = 0; i < gray.length; i++) {
+    gray[i] = Math.max(0, Math.min(255, gray[i] + amount * 1.5 * (gray[i] - blurred[i])));
   }
-  
-  // ---- STEP E: Tonal Posterization ----
-  // Crush continuous shades into discrete zones (3 to 6)
+}
+
+function hexBlur(src, cols, rows) {
+  const dest = new Float32Array(src.length);
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      let sum = src[r * cols + c] * 2;
+      let weight = 2;
+      for (const nb of getHexNeighbors(r, c, rows, cols)) {
+        sum += src[nb.r * cols + nb.c];
+        weight += 1;
+      }
+      dest[r * cols + c] = sum / weight;
+    }
+  }
+  return dest;
+}
+
+// Tone curve for the dither method (<1 lifts light midtones such as skin so
+// faces keep their shape instead of washing out to empty canvas)
+const DITHER_TONE_GAMMA = 0.8;
+
+// Share of a hex cell's area covered by a bindi of the given diameter
+function bindiCoverage(diameterMM) {
+  const pitch = state.physicalCellSizeMM;
+  const cellArea = pitch * pitch * HEX_ROW_RATIO;
+  return Math.min(1, (Math.PI * diameterMM * diameterMM / 4) / cellArea);
+}
+
+// ---- STEP D1: Hex error-diffusion dithering (recommended) ----
+// Each cell picks the bindi size whose ink coverage is closest to the target
+// tone; the leftover error is pushed to unprocessed neighbours so that the
+// average darkness of every small area matches the photo. This gives many more
+// apparent tones than there are bindi sizes, and keeps edges that a few cells
+// wide would otherwise be averaged away.
+function quantizeDithered(gray, cols, rows) {
+  const levels = state.bindiCount;
+  const coverage = [0];
+  for (let i = 0; i < levels; i++) coverage.push(bindiCoverage(state.bindiSizes[i]));
+  const maxCoverage = Math.max(...coverage);
+
+  const bg = state.bgThreshold / 100;
+  const strength = state.ditherStrength / 100;
+  const err = new Float32Array(cols * rows);
+
+  state.gridData = Array.from({ length: rows }, () => new Uint8Array(cols));
+
+  for (let r = 0; r < rows; r++) {
+    const isOdd = (r % 2 === 1);
+    const leftToRight = (r % 2 === 0); // serpentine scan avoids diagonal streaks
+    const dir = leftToRight ? 1 : -1;
+    // Hex neighbours in the next row: even rows -> (c-1, c), odd rows -> (c, c+1)
+    const belowA = isOdd ? 0 : -1;
+    const belowB = isOdd ? 1 : 0;
+
+    for (let k = 0; k < cols; k++) {
+      const c = leftToRight ? k : cols - 1 - k;
+      const idx = r * cols + c;
+      const normalized = gray[idx] / 255;
+      const tone = state.invertMapping ? 1 - normalized : normalized;
+
+      // Background suppression: no bindi and no error carried into the background
+      if (tone <= bg) {
+        state.gridData[r][c] = 0;
+        continue;
+      }
+
+      const mapped = Math.pow((tone - bg) / (1 - bg), DITHER_TONE_GAMMA);
+      const target = mapped * maxCoverage;
+      const wanted = target + err[idx];
+
+      let best = 0, bestDiff = Infinity;
+      for (let lv = 0; lv <= levels; lv++) {
+        const d = Math.abs(wanted - coverage[lv]);
+        if (d < bestDiff) { bestDiff = d; best = lv; }
+      }
+      state.gridData[r][c] = best;
+
+      let e = (wanted - coverage[best]) * strength;
+      e = Math.max(-maxCoverage, Math.min(maxCoverage, e));
+      if (e === 0) continue;
+
+      // Weights: forward 7/16, the two cells below 9/32 each
+      const fwd = c + dir;
+      if (fwd >= 0 && fwd < cols) err[idx + dir] += e * 0.4375;
+      if (r + 1 < rows) {
+        const nextRow = (r + 1) * cols;
+        const ca = c + belowA, cb = c + belowB;
+        if (ca >= 0 && ca < cols) err[nextRow + ca] += e * 0.28125;
+        if (cb >= 0 && cb < cols) err[nextRow + cb] += e * 0.28125;
+      }
+    }
+  }
+}
+
+// ---- STEP D2: Classic posterised zones (original look) ----
+function quantizeClassic(grayGrid, cols, rows) {
+  // Tonal posterisation into 3–6 zones
   const numZones = state.posterizationZones || 4;
   const zoneWidth = 256 / numZones;
   for (let i = 0; i < grayGrid.length; i++) {
-    const val = grayGrid[i];
-    const zoneIndex = Math.max(0, Math.min(numZones - 1, Math.floor(val / zoneWidth)));
+    const zoneIndex = Math.max(0, Math.min(numZones - 1, Math.floor(grayGrid[i] / zoneWidth)));
     grayGrid[i] = (zoneIndex + 0.5) * zoneWidth;
   }
-  
-  // ---- STEP E.5: Sigmoid Tone Curve ----
-  // Applies an S-curve to push highlights brighter and shadows darker
-  // Runs AFTER posterization to add contrast separation between discrete zones
-  const sigmoidSteepness = 5;
-  const sigmoidMidpoint = 0.5;
-  
+
+  // Sigmoid S-curve for separation between zones
   for (let i = 0; i < grayGrid.length; i++) {
-    let n = grayGrid[i] / 255; // normalize 0-1
-    // Sigmoid: f(x) = 1 / (1 + e^(-k*(x - mid)))
-    n = 1.0 / (1.0 + Math.exp(-sigmoidSteepness * (n - sigmoidMidpoint)));
-    grayGrid[i] = n * 255;
+    const n = grayGrid[i] / 255;
+    grayGrid[i] = 255 / (1 + Math.exp(-5 * (n - 0.5)));
   }
-  
-  // ---- STEP F: Quantize to Bindi Levels with Size Boost ----
+
   state.gridData = Array.from({ length: rows }, () => new Uint8Array(cols));
-  
-  // Background suppression threshold from UI slider (0–30%)
   const bgThreshold = state.bgThreshold / 100;
-  
+
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
-      const val = grayGrid[y * cols + x];
-      let normalized = val / 255; // 0 = black, 1 = white
+      const normalized = grayGrid[y * cols + x] / 255;
+      const tone = state.invertMapping ? 1 - normalized : normalized;
       let level = 0;
-      
-      if (state.invertMapping) {
-        // Darker pixels = Larger bindis
-        const darkness = 1 - normalized;
-        
-        if (darkness > bgThreshold) {
-          const mapped = (darkness - bgThreshold) / (1 - bgThreshold);
-          // Size boost exponent: gentler curve to preserve midtone differentiation
-          const curved = Math.pow(mapped, 0.75);
-          level = Math.ceil(curved * state.bindiCount);
-          level = Math.max(1, Math.min(state.bindiCount, level));
-        }
-      } else {
-        // Lighter pixels = Larger bindis
-        if (normalized > bgThreshold) {
-          const mapped = (normalized - bgThreshold) / (1 - bgThreshold);
-          const curved = Math.pow(mapped, 0.6);
-          level = Math.ceil(curved * state.bindiCount);
-          level = Math.max(1, Math.min(state.bindiCount, level));
-        }
+      if (tone > bgThreshold) {
+        const mapped = (tone - bgThreshold) / (1 - bgThreshold);
+        const curved = Math.pow(mapped, state.invertMapping ? 0.75 : 0.6);
+        level = Math.max(1, Math.min(state.bindiCount, Math.ceil(curved * state.bindiCount)));
       }
-      
       state.gridData[y][x] = level;
     }
   }
-  
-  // ---- STEP G: Tonal Locking / Local Smoothing (Hex-aware Median Filter) ----
-  // Run 2 passes of neighborhood smoothing to consolidate shadow masses
-  for (let pass = 0; pass < 2; pass++) {
+
+  // Median smoothing consolidates shadow masses, but on small grids it erases
+  // features only 1–2 cells wide (eyes), so use fewer passes there.
+  const passes = cols >= 80 ? 2 : (cols >= 40 ? 1 : 0);
+  for (let pass = 0; pass < passes; pass++) {
     const tempGrid = state.gridData.map(row => new Uint8Array(row));
     for (let y = 0; y < rows; y++) {
       for (let x = 0; x < cols; x++) {
         const currentLevel = tempGrid[y][x];
         if (currentLevel === 0) continue;
-        
-        const neighbors = getHexNeighbors(y, x, rows, cols);
-        const neighborLevels = [];
-        for (const n of neighbors) {
-          neighborLevels.push(tempGrid[n.r][n.c]);
-        }
-        
+        const neighborLevels = getHexNeighbors(y, x, rows, cols).map(n => tempGrid[n.r][n.c]);
         if (neighborLevels.length === 0) continue;
-        
-        // Include the cell's own level to prevent over-smoothing
         neighborLevels.push(currentLevel);
-        
-        // Find median
         neighborLevels.sort((a, b) => a - b);
         const median = neighborLevels[Math.floor(neighborLevels.length / 2)];
-        
-        const allowedDiff = 1;
-        
-        if (Math.abs(currentLevel - median) > allowedDiff) {
-          state.gridData[y][x] = median;
-        }
+        if (Math.abs(currentLevel - median) > 1) state.gridData[y][x] = median;
       }
     }
   }
@@ -790,40 +946,6 @@ function bilateralFilter(src, width, height, spaceSigma, rangeSigma) {
       }
       
       dest[y * width + x] = sumWeight > 0 ? (sumVal / sumWeight) : centerVal;
-    }
-  }
-  
-  return dest;
-}
-
-// Gaussian blur helper (5x5 kernel, separable for performance)
-function gaussianBlur5x5(src, width, height) {
-  // 5-tap Gaussian kernel (sigma ≈ 1.0): [1, 4, 6, 4, 1] / 16
-  const kernel = [1/16, 4/16, 6/16, 4/16, 1/16];
-  const temp = new Float32Array(width * height);
-  const dest = new Float32Array(width * height);
-  
-  // Horizontal pass
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      let sum = 0;
-      for (let k = -2; k <= 2; k++) {
-        const sx = Math.max(0, Math.min(width - 1, x + k));
-        sum += src[y * width + sx] * kernel[k + 2];
-      }
-      temp[y * width + x] = sum;
-    }
-  }
-  
-  // Vertical pass
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      let sum = 0;
-      for (let k = -2; k <= 2; k++) {
-        const sy = Math.max(0, Math.min(height - 1, y + k));
-        sum += temp[sy * width + x] * kernel[k + 2];
-      }
-      dest[y * width + x] = sum;
     }
   }
   
