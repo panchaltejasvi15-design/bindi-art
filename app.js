@@ -1658,10 +1658,8 @@ function exportFullSizePDF() {
   const offsetX = (canvasWidthMM - gridWidthMM) / 2;
   const offsetY = (canvasHeightMM - gridHeightMM) / 2;
   
-  // Pre-compute font size once (used for all level numbers)
-  const fontSize = Math.min(8, cellSizeMM * 0.5);
-
-  // --- Pass 1: Draw bindi circle guides (only non-empty cells) ---
+  // --- Draw bindi circle guides (only non-empty cells). No level numbers:
+  // the circle's size alone shows which bindi goes there. ---
   doc.setDrawColor(100, 100, 100);
   doc.setLineWidth(0.2);
   
@@ -1678,30 +1676,6 @@ function exportFullSizePDF() {
       const bindiRadiusMM = state.bindiSizes[level - 1] / 2;
       
       doc.circle(centerX, centerY, bindiRadiusMM);
-    }
-  }
-  
-  // --- Pass 2: Draw level numbers (only non-empty cells) ---
-  doc.setFontSize(fontSize);
-  doc.setTextColor(60, 60, 60);
-  
-  for (let r = 0; r < rows; r++) {
-    const isOdd = (r % 2 === 1);
-    const hexShift = isOdd ? cellSizeMM * 0.5 : 0;
-    
-    for (let c = 0; c < cols; c++) {
-      const level = state.gridData[r][c];
-      if (level <= 0) continue;
-      
-      const centerX = offsetX + c * cellSizeMM + cellSizeMM / 2 + hexShift;
-      const centerY = offsetY + r * hexRowHeightMM + cellSizeMM / 2;
-      
-      doc.text(
-        String(level),
-        centerX,
-        centerY + 0.3,
-        { align: 'center' }
-      );
     }
   }
   
