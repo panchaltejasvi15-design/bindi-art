@@ -143,8 +143,82 @@ const el = {
 document.addEventListener('DOMContentLoaded', () => {
   initBindiSizesInputs();
   setupEventListeners();
+  addSliderStepButtons();
   updateUIStrings();
 });
+
+// Adds ◀ ▶ buttons around every slider. A click moves the slider one step;
+// holding a button keeps stepping, speeding up the longer it is held.
+function addSliderStepButtons() {
+  document.querySelectorAll('input[type="range"]').forEach((slider) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'slider-stepper';
+    slider.parentNode.insertBefore(wrap, slider);
+
+    const makeButton = (dir) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'step-btn';
+      btn.textContent = dir < 0 ? '\u25C0' : '\u25B6';
+      btn.setAttribute('aria-label', dir < 0 ? 'Decrease' : 'Increase');
+      btn.title = dir < 0 ? 'Decrease (hold to repeat)' : 'Increase (hold to repeat)';
+      attachHoldToStep(btn, slider, dir);
+      return btn;
+    };
+
+    wrap.appendChild(makeButton(-1));
+    wrap.appendChild(slider);
+    wrap.appendChild(makeButton(1));
+  });
+}
+
+function stepSlider(slider, dir) {
+  const before = slider.value;
+  if (dir > 0) slider.stepUp(); else slider.stepDown();
+  if (slider.value === before) return false; // already at min / max
+  slider.dispatchEvent(new Event('input', { bubbles: true }));
+  return true;
+}
+
+function attachHoldToStep(btn, slider, dir) {
+  let timer = null;
+  let repeats = 0;
+
+  const stop = () => {
+    clearTimeout(timer);
+    timer = null;
+  };
+
+  const repeat = () => {
+    if (!stepSlider(slider, dir)) { stop(); return; }
+    repeats++;
+    // Start at ~8 steps/second, speed up to ~25 steps/second while held
+    const delay = repeats < 10 ? 120 : (repeats < 30 ? 70 : 40);
+    timer = setTimeout(repeat, delay);
+  };
+
+  btn.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    btn.setPointerCapture(e.pointerId);
+    stop();
+    repeats = 0;
+    stepSlider(slider, dir);
+    timer = setTimeout(repeat, 400); // short pause before auto-repeat starts
+  });
+  btn.addEventListener('pointerup', stop);
+  btn.addEventListener('pointercancel', stop);
+  btn.addEventListener('lostpointercapture', stop);
+  btn.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // Keyboard users: Enter / Space step once
+  btn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      stepSlider(slider, dir);
+    }
+  });
+}
 
 function setupEventListeners() {
   // Drag and drop image
