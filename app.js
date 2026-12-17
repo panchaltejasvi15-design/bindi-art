@@ -17,6 +17,7 @@ const state = {
   ditherStrength: 85,       // % of tone error passed to neighbours (dither method)
   detailBoost: 50,          // % local-contrast boost at single-bindi scale
   bgThreshold: 8,           // Background suppression threshold 0-30 (%)
+  shadowThreshold: 15,      // Darkest % of tones filled with the largest bindi, 0-30 (%)
   invertMapping: true,      // True: Darker = Larger bindis, False: Lighter = Larger bindis
   colorCodePrint: false,    // True: Faintly color-code numbers on print pages
   activeTab: 'preview-panel', // Active workspace tab
@@ -328,6 +329,12 @@ function setupEventListeners() {
   el.sliderDitherStrength.addEventListener('input', (e) => {
     state.ditherStrength = parseInt(e.target.value, 10);
     el.valDitherStrength.textContent = state.ditherStrength + '%';
+    processAndRender();
+  });
+
+  document.getElementById('slider-shadow-threshold').addEventListener('input', (e) => {
+    state.shadowThreshold = parseInt(e.target.value, 10);
+    document.getElementById('val-shadow-threshold').textContent = state.shadowThreshold + '%';
     processAndRender();
   });
 
@@ -769,10 +776,20 @@ function normalizeTones(gray) {
     }
   }
 
-  // Equalisation LUT
+  // Contrast-limited equalisation LUT: cap every histogram bin so that a
+  // tone range holding lots of pixels (e.g. dark hair) can't be stretched
+  // much; otherwise faint texture inside it turns into visible light streaks
+  const clipFactor = 2; // max stretch of any tone range
+  const limit = clipFactor * n / 256;
+  let excess = 0;
+  const clipped = new Float32Array(256);
+  for (let i = 0; i < 256; i++) {
+    clipped[i] = Math.min(histogram[i], limit);
+    excess += histogram[i] - clipped[i];
+  }
   const cdf = new Float32Array(256);
-  cdf[0] = histogram[0];
-  for (let i = 1; i < 256; i++) cdf[i] = cdf[i - 1] + histogram[i];
+  cdf[0] = clipped[0] + excess / 256;
+  for (let i = 1; i < 256; i++) cdf[i] = cdf[i - 1] + clipped[i] + excess / 256;
   let cdfMin = 0;
   for (let i = 0; i < 256; i++) { if (cdf[i] > 0) { cdfMin = cdf[i]; break; } }
   const eqLUT = new Float32Array(256);
@@ -844,6 +861,7 @@ function quantizeDithered(gray, cols, rows) {
   const maxCoverage = Math.max(...coverage);
 
   const bg = state.bgThreshold / 100;
+  const solid = 1 - state.shadowThreshold / 100;
   const strength = state.ditherStrength / 100;
   const err = new Float32Array(cols * rows);
 
@@ -869,7 +887,16 @@ function quantizeDithered(gray, cols, rows) {
         continue;
       }
 
-      const mapped = Math.pow((tone - bg) / (1 - bg), DITHER_TONE_GAMMA);
+      // Solid shadows: the darkest tones (e.g. black hair) all get the largest
+      // bindi, with no error carried over. Without this, dithering sprinkles
+      // the next size down through near-black areas, which shows as light
+      // streaks because the top two sizes differ a lot in ink coverage.
+      if (tone >= solid) {
+        state.gridData[r][c] = levels;
+        continue;
+      }
+
+      const mapped = Math.pow(Math.min(1, (tone - bg) / (solid - bg)), DITHER_TONE_GAMMA);
       const target = mapped * maxCoverage;
       const wanted = target + err[idx];
 
@@ -921,7 +948,9 @@ function quantizeClassic(grayGrid, cols, rows) {
       const normalized = grayGrid[y * cols + x] / 255;
       const tone = state.invertMapping ? 1 - normalized : normalized;
       let level = 0;
-      if (tone > bgThreshold) {
+      if (tone >= 1 - state.shadowThreshold / 100) {
+        level = state.bindiCount;
+      } else if (tone > bgThreshold) {
         const mapped = (tone - bgThreshold) / (1 - bgThreshold);
         const curved = Math.pow(mapped, state.invertMapping ? 0.75 : 0.6);
         level = Math.max(1, Math.min(state.bindiCount, Math.ceil(curved * state.bindiCount)));
