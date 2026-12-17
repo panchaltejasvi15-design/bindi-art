@@ -309,7 +309,7 @@ label {
   font-weight: 500;
 }
 
-input[type="number"], select {
+input[type="number"], input[type="text"], select {
   width: 100%;
   background-color: var(--bg-secondary);
   border: 1px solid var(--border-color);
@@ -322,7 +322,7 @@ input[type="number"], select {
   transition: border-color var(--transition-speed);
 }
 
-input[type="number"]:focus, select:focus {
+input[type="number"]:focus, input[type="text"]:focus, select:focus {
   border-color: var(--accent-color);
 }
 

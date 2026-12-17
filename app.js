@@ -35,7 +35,9 @@ const state = {
   structurePreservation: true,  // boolean
   midtoneCompression: 40,       // percentage (0-100)
   numBuilders: 1,               // integer
-  builderSpeed: 400             // bindis per hour
+  builderSpeed: 400,           // bindis per hour
+  pdfLineWeight: 'standard',   // 'fine' | 'standard' | 'bold' circle outlines in the Full Size PDF
+  brandName: ''                // printed in the Full Size PDF title block
 };
 
 // Paper Dimensions (Total dimensions in mm)
@@ -317,6 +319,14 @@ function setupEventListeners() {
     exportFullSizePDF();
   });
 
+  // Full Size PDF options (only used when exporting)
+  document.getElementById('select-pdf-line-weight').addEventListener('change', (e) => {
+    state.pdfLineWeight = e.target.value;
+  });
+  document.getElementById('input-brand-name').addEventListener('input', (e) => {
+    state.brandName = e.target.value;
+  });
+
   // Mode Switching
   el.btnModeStandard.addEventListener('click', () => {
     el.btnModeStandard.classList.add('active');
@@ -521,7 +531,10 @@ function calculateGridDimensions() {
   state.hexRowHeightMM = state.physicalCellSizeMM * 0.8660254;
   
   // Calculate maximum physical grid size
-  let cols = Math.floor(activeWidthMM / state.physicalCellSizeMM);
+  // Odd rows are shifted half a cell right, so leave room for that half cell
+  // or the last column would hang over the canvas edge
+  let cols = Math.floor(activeWidthMM / state.physicalCellSizeMM - 0.5);
+  if (cols < 1) cols = 1;
   let rows = Math.floor((activeHeightMM - state.physicalCellSizeMM) / state.hexRowHeightMM) + 1;
   if (rows < 1) rows = 1;
   
@@ -1616,6 +1629,12 @@ function switchTab(tabId) {
 // FULL SIZE PDF EXPORT (SINGLE PAGE, EXACT CANVAS DIMENSIONS)
 // ==========================================================================
 
+// Line weights for the printed circle outlines (mm). Thin grey lines get
+// screened into dots by printers and look fuzzy, so outlines are solid black.
+const PDF_LINE_WEIGHTS = { fine: 0.25, standard: 0.35, bold: 0.5 };
+// Margin around the artwork that carries trim marks and the title block (mm)
+const PDF_MARGIN_MM = 25;
+
 function exportFullSizePDF() {
   // Access jsPDF from the UMD global
   if (!window.jspdf || !window.jspdf.jsPDF) {
@@ -1627,73 +1646,62 @@ function exportFullSizePDF() {
 
   try {
 
-  // Canvas dimensions in mm
+  // Artwork (canvas) dimensions in mm. The PDF page adds a margin all round so
+  // the exact canvas area can be trimmed along the crop marks.
   const canvasWidthMM = state.canvasWidthM * 1000;
   const canvasHeightMM = state.canvasHeightM * 1000;
-  
-  // Determine orientation for jsPDF (it needs to know which is wider)
-  const orientation = canvasWidthMM >= canvasHeightMM ? 'landscape' : 'portrait';
-  
-  // Create the PDF with exact canvas dimensions as the page size
+  const M = PDF_MARGIN_MM;
+  // Bottom margin grows with the largest bindi so the to-scale key fits
+  const bottomM = Math.max(30, Math.max(...state.bindiSizes) + 16);
+  const pageWidthMM = canvasWidthMM + 2 * M;
+  const pageHeightMM = canvasHeightMM + M + bottomM;
+
   const doc = new jsPDF({
-    orientation: orientation,
+    orientation: pageWidthMM >= pageHeightMM ? 'landscape' : 'portrait',
     unit: 'mm',
-    format: [canvasWidthMM, canvasHeightMM]
+    format: [pageWidthMM, pageHeightMM]
   });
-  
-  // Explicitly set font to helvetica to avoid ZapfDingbats warnings
   doc.setFont('helvetica', 'normal');
-  
+
   // Physical grid parameters
   const cellSizeMM = state.physicalCellSizeMM;
   const hexRowHeightMM = state.hexRowHeightMM;
   const cols = state.gridCols;
   const rows = state.gridRows;
-  
-  // Calculate the full grid physical extent
   const gridWidthMM = (cols + 0.5) * cellSizeMM;
   const gridHeightMM = (rows - 1) * hexRowHeightMM + cellSizeMM;
-  
-  // Center the grid on the page
-  const offsetX = (canvasWidthMM - gridWidthMM) / 2;
-  const offsetY = (canvasHeightMM - gridHeightMM) / 2;
-  
-  // --- Draw bindi circle guides (only non-empty cells). No level numbers:
-  // the circle's size alone shows which bindi goes there. ---
-  doc.setDrawColor(100, 100, 100);
-  doc.setLineWidth(0.2);
-  
+
+  // Centre the grid on the canvas area
+  const offsetX = M + (canvasWidthMM - gridWidthMM) / 2;
+  const offsetY = M + (canvasHeightMM - gridHeightMM) / 2;
+
+  // --- Bindi circle guides: solid black vector outlines, no numbers ---
+  const lineWeight = PDF_LINE_WEIGHTS[state.pdfLineWeight] || PDF_LINE_WEIGHTS.standard;
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(lineWeight);
+
   for (let r = 0; r < rows; r++) {
-    const isOdd = (r % 2 === 1);
-    const hexShift = isOdd ? cellSizeMM * 0.5 : 0;
-    
+    const hexShift = (r % 2 === 1) ? cellSizeMM * 0.5 : 0;
     for (let c = 0; c < cols; c++) {
       const level = state.gridData[r][c];
-      if (level <= 0) continue; // Skip empty cells entirely
-      
+      if (level <= 0) continue;
       const centerX = offsetX + c * cellSizeMM + cellSizeMM / 2 + hexShift;
       const centerY = offsetY + r * hexRowHeightMM + cellSizeMM / 2;
-      const bindiRadiusMM = state.bindiSizes[level - 1] / 2;
-      
-      doc.circle(centerX, centerY, bindiRadiusMM);
+      // Draw on the centre line of the stroke so the outer edge sits on the
+      // true bindi diameter
+      const radius = Math.max(0.1, state.bindiSizes[level - 1] / 2 - lineWeight / 2);
+      doc.circle(centerX, centerY, radius, 'S');
     }
   }
-  
-  // Add a small metadata label at the bottom-right corner
-  doc.setFontSize(6);
-  doc.setTextColor(180, 180, 180);
-  doc.text(
-    `Bindi Portrait Template | ${canvasWidthMM}mm \u00d7 ${canvasHeightMM}mm | ${cols}\u00d7${rows} grid | Cell: ${cellSizeMM.toFixed(1)}mm`,
-    canvasWidthMM - 2,
-    canvasHeightMM - 2,
-    { align: 'right' }
-  );
-  
+
+  drawPdfTrimMarks(doc, M, canvasWidthMM, canvasHeightMM);
+  drawPdfTitleBlock(doc, M, canvasWidthMM, canvasHeightMM);
+
   // Generate filename
   const widthCm = Math.round(canvasWidthMM / 10);
   const heightCm = Math.round(canvasHeightMM / 10);
   const filename = `bindi-template-${widthCm}x${heightCm}cm-fullsize.pdf`;
-  
+
   // Save the PDF using manual blob download (more reliable than doc.save)
   const pdfBlob = doc.output('blob');
   const blobUrl = URL.createObjectURL(pdfBlob);
@@ -1710,6 +1718,77 @@ function exportFullSizePDF() {
     console.error('Error generating PDF:', err);
     alert('Error generating PDF: ' + err.message);
   }
+}
+
+// Thin border around the canvas area plus corner crop marks in the margin
+function drawPdfTrimMarks(doc, M, w, h) {
+  doc.setDrawColor(0, 0, 0);
+
+  // Hairline border showing the exact canvas edge
+  doc.setLineWidth(0.15);
+  doc.rect(M, M, w, h, 'S');
+
+  // Crop marks: short lines in the margin, aligned with each canvas edge,
+  // starting 3 mm away from the corner so they're not cut into the artwork
+  doc.setLineWidth(0.25);
+  const gap = 3, len = 10;
+  const corners = [[M, M, -1, -1], [M + w, M, 1, -1], [M, M + h, -1, 1], [M + w, M + h, 1, 1]];
+  for (const [x, y, sx, sy] of corners) {
+    doc.line(x + sx * gap, y, x + sx * (gap + len), y);
+    doc.line(x, y + sy * gap, x, y + sy * (gap + len));
+  }
+}
+
+// Title block in the bottom margin: brand, size, grid, bindi count and a
+// to-scale key of every bindi size (needed now the circles carry no numbers)
+function drawPdfTitleBlock(doc, M, w, h) {
+  const maxD = Math.max(...state.bindiSizes);
+  // Key circles start 5 mm below the canvas; text is centred on them
+  const circleY = M + h + 5 + maxD / 2;
+  const baseY = circleY;
+  const left = M + 16;          // clear of the crop marks
+  const right = M + w - 16;
+
+  // Count bindis per size
+  const counts = new Array(state.bindiCount).fill(0);
+  let total = 0;
+  for (const row of state.gridData) {
+    for (const lv of row) {
+      if (lv > 0) { counts[lv - 1]++; total++; }
+    }
+  }
+
+  // Left: brand and project details
+  doc.setTextColor(0, 0, 0);
+  const brand = (state.brandName || '').trim();
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.text(brand || 'Bindi Portrait Template', left, baseY - 2);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.5);
+  const { widthMM, heightMM } = getPortraitSizeMM();
+  const details = `Canvas ${(w / 10).toFixed(0)} \u00d7 ${(h / 10).toFixed(0)} cm  \u00b7  ` +
+    `Artwork ${(widthMM / 10).toFixed(0)} \u00d7 ${(heightMM / 10).toFixed(0)} cm  \u00b7  ` +
+    `${total.toLocaleString()} bindis  \u00b7  Print at 100% scale, trim on the crop marks`;
+  doc.text(details, left, baseY + 3.5);
+
+  // Right: to-scale size key, laid out right-to-left from the right edge
+  const lineWeight = PDF_LINE_WEIGHTS[state.pdfLineWeight] || PDF_LINE_WEIGHTS.standard;
+  doc.setFontSize(6.5);
+  let x = right;
+  for (let i = state.bindiCount - 1; i >= 0; i--) {
+    const d = state.bindiSizes[i];
+    const slot = Math.max(d, 16) + 4;
+    const cx = x - slot / 2;
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(lineWeight);
+    doc.circle(cx, circleY, Math.max(0.1, d / 2 - lineWeight / 2), 'S');
+    doc.text(`${d} mm \u00d7${counts[i].toLocaleString()}`, cx, circleY + maxD / 2 + 4, { align: 'center' });
+    x -= slot;
+  }
+  doc.setFont('helvetica', 'bold');
+  doc.text('BINDI KEY', x - 2, circleY + 1, { align: 'right' });
+  doc.setFont('helvetica', 'normal');
 }
 // ==========================================================================
 // COLOR HELPERS
