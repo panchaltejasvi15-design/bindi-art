@@ -1758,8 +1758,8 @@ function switchTab(tabId) {
 // Line weights for the printed circle outlines (mm). Thin grey lines get
 // screened into dots by printers and look fuzzy, so outlines are solid black.
 const PDF_LINE_WEIGHTS = { fine: 0.25, standard: 0.35, bold: 0.5 };
-// Blank edge kept around the outermost circles so none get cut when trimmed (mm)
-const PDF_EDGE_MM = 5;
+// Blank margin around the outermost circles for framing / mounting: 1.5 inch (mm)
+const PDF_EDGE_MM = 1.5 * 25.4;
 
 function exportFullSizePDF() {
   // Access jsPDF from the UMD global
