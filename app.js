@@ -1761,7 +1761,7 @@ const PDF_LINE_WEIGHTS = { fine: 0.25, standard: 0.35, bold: 0.5 };
 // Blank margin around the outermost circles for framing / mounting: 1.5 inch (mm)
 const PDF_EDGE_MM = 1.5 * 25.4;
 
-function exportFullSizePDF() {
+async function exportFullSizePDF() {
   // Access jsPDF from the UMD global
   if (!window.jspdf || !window.jspdf.jsPDF) {
     alert('PDF library not loaded. Please hard-refresh the page (Ctrl+Shift+R) and try again.');
@@ -1805,6 +1805,14 @@ function exportFullSizePDF() {
   const offsetX = PDF_EDGE_MM - minX;
   const offsetY = PDF_EDGE_MM - minY;
 
+  // Ask for the file name (and, where supported, the save location) first,
+  // while the click still counts as a user action for the browser
+  const widthCm = Math.round(pageWidthMM / 10);
+  const heightCm = Math.round(pageHeightMM / 10);
+  const suggestedName = `bindi-template-${widthCm}x${heightCm}cm-fullsize.pdf`;
+  const target = await chooseSaveTarget(suggestedName);
+  if (!target) return; // cancelled
+
   const doc = new jsPDF({
     orientation: pageWidthMM >= pageHeightMM ? 'landscape' : 'portrait',
     unit: 'mm',
@@ -1820,14 +1828,54 @@ function exportFullSizePDF() {
     doc.circle(offsetX + x, offsetY + y, Math.max(0.1, d / 2 - lineWeight / 2), 'S');
   }
 
-  // Filename carries the real printed sheet size
-  const widthCm = Math.round(pageWidthMM / 10);
-  const heightCm = Math.round(pageHeightMM / 10);
-  const filename = `bindi-template-${widthCm}x${heightCm}cm-fullsize.pdf`;
-
-  // Save the PDF using manual blob download (more reliable than doc.save)
   const pdfBlob = doc.output('blob');
-  const blobUrl = URL.createObjectURL(pdfBlob);
+  if (target.handle) {
+    const writable = await target.handle.createWritable();
+    await writable.write(pdfBlob);
+    await writable.close();
+  } else {
+    downloadBlob(pdfBlob, target.name);
+  }
+
+  } catch (err) {
+    console.error('Error generating PDF:', err);
+    alert('Error generating PDF: ' + err.message);
+  }
+}
+// Lets the user name the PDF before it is saved.
+//  - Chrome / Edge on desktop: the system "Save As" dialog (name + folder)
+//  - Other browsers: a name prompt, then a normal download with that name
+// Returns { handle } or { name }, or null if the user cancelled.
+async function chooseSaveTarget(suggestedName) {
+  if (typeof window.showSaveFilePicker === 'function') {
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName,
+        types: [{ description: 'PDF document', accept: { 'application/pdf': ['.pdf'] } }]
+      });
+      return { handle };
+    } catch (err) {
+      if (err && err.name === 'AbortError') return null; // user cancelled
+      // Not allowed here (e.g. inside an embedded frame): fall back to a prompt
+      console.warn('Save dialog unavailable, falling back to a name prompt:', err);
+    }
+  }
+
+  const entered = window.prompt('Name your PDF file:', suggestedName.replace(/\.pdf$/i, ''));
+  if (entered === null) return null; // cancelled
+  return { name: cleanPdfFileName(entered, suggestedName) };
+}
+
+// Strips characters that aren't allowed in file names and makes sure it ends in .pdf
+function cleanPdfFileName(name, fallback) {
+  let clean = String(name).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').trim().replace(/^\.+/, '');
+  if (!clean) return fallback;
+  if (!/\.pdf$/i.test(clean)) clean += '.pdf';
+  return clean;
+}
+
+function downloadBlob(blob, filename) {
+  const blobUrl = URL.createObjectURL(blob);
   const downloadLink = document.createElement('a');
   downloadLink.href = blobUrl;
   downloadLink.download = filename;
@@ -1836,12 +1884,8 @@ function exportFullSizePDF() {
   downloadLink.click();
   document.body.removeChild(downloadLink);
   setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
-
-  } catch (err) {
-    console.error('Error generating PDF:', err);
-    alert('Error generating PDF: ' + err.message);
-  }
 }
+
 // ==========================================================================
 // COLOR HELPERS
 // ==========================================================================
