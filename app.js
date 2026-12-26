@@ -1760,6 +1760,11 @@ function switchTab(tabId) {
 const PDF_LINE_WEIGHTS = { fine: 0.25, standard: 0.35, bold: 0.5 };
 // Blank margin around the outermost circles for framing / mounting: 1.5 inch (mm)
 const PDF_EDGE_MM = 1.5 * 25.4;
+// Labels printed just below the artwork in the Full Size PDF
+const PDF_LABEL_LEFT = 'The Education Lab';
+const PDF_LABEL_RIGHT = 'Project Kiran';
+const PDF_LABEL_GAP_MM = 4;   // space between the lowest circles and the labels
+const PDF_LABEL_FONT_PT = 14;
 
 async function exportFullSizePDF() {
   // Access jsPDF from the UMD global
@@ -1827,6 +1832,15 @@ async function exportFullSizePDF() {
     // Stroke sits inside the circle so its outer edge is the true bindi diameter
     doc.circle(offsetX + x, offsetY + y, Math.max(0.1, d / 2 - lineWeight / 2), 'S');
   }
+
+  // Footer labels just below the lowest circles: left under the artwork's left
+  // edge, right under its right edge (inside the blank framing margin)
+  const labelTopY = offsetY + maxY + PDF_LABEL_GAP_MM;
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(PDF_LABEL_FONT_PT);
+  doc.setTextColor(0, 0, 0);
+  doc.text(PDF_LABEL_LEFT, offsetX + minX, labelTopY, { baseline: 'top' });
+  doc.text(PDF_LABEL_RIGHT, offsetX + maxX, labelTopY, { align: 'right', baseline: 'top' });
 
   const pdfBlob = doc.output('blob');
   if (target.handle) {
